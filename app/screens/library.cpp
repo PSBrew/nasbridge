@@ -69,7 +69,7 @@ constexpr float kMargin = 96.0f;
 // row ends at the bottom with no empty row under it.
 const Rect kGrid{kMargin, 230.0f, 1728.0f, 732.0f};
 const Rect kPageCover{kMargin, 150.0f, 300.0f, 300.0f};
-const Rect kPanel{1236.0f, 490.0f, 588.0f, 400.0f};
+const Rect kPanel{1236.0f, 410.0f, 588.0f, 480.0f};
 constexpr float kCoverRadius = 14.0f;
 constexpr float kLoadingMin = 0.8f;   // the loading screen never flashes shorter
 constexpr float kLoadingSaved = 8.0f; // with a saved library, the NAS check waits this long
@@ -613,7 +613,7 @@ class Library final : public app::Concept
     }
 
   private:
-    static constexpr int kActions = 2;
+    static constexpr int kActions = 3;
 
     // PC preview only: a queue to show in the panel, copying at a wandering speed.
     QueueStatus demo_queue() const
@@ -890,6 +890,7 @@ class Library final : public app::Concept
         game.title = found.title;
         game.format = !found.image                              ? "Game folder"
                       : is_compressed_image_name(found.image_path) ? "ffpfsc image"
+                      : is_package_name(found.image_path)          ? "Game package"
                                                                    : "exFAT image";
         game.label = game.format;
         game.title_id = found.title_id;
@@ -1195,6 +1196,7 @@ class Library final : public app::Concept
     {
         none,
         enqueue,     // add to the copy queue
+        install,     // install a .pkg with the PS5 installer
         destination, // choose where copies go
         pause,       // pause the queue
         resume,      // resume the queue
@@ -1224,9 +1226,12 @@ class Library final : public app::Concept
     }
 
     // The game ShadowMountPlus has for this one (by title ID), if any.
+    // An update or add-on package shares its game's title ID: the game being
+    // there doesn't mean it is, and deleting "it" would delete the game.
+    // Those never count as on the PS5 (they can always be queued).
     const SmpGame *ps5_game(const Game &game) const
     {
-        if (game.title_id.empty())
+        if (game.title_id.empty() || is_addition(game))
             return nullptr;
         for (const SmpGame &smp : space_.games)
             if (smp.title_id == game.title_id && drive_connected(space_, smp.path))
@@ -1306,9 +1311,12 @@ class Library final : public app::Concept
         }
         if (game.on_ps5)
         {
+            const SmpGame *smp = ps5_game(game);
+            const bool can_delete = smp == nullptr || smp->supports_uninstall;
             const bool other = removal_.busy();
-            out[0] = {other ? "Another game is being deleted" : "Delete from PS5", Command::remove,
-                      !other, false};
+            out[0] = {can_delete ? (other ? "Another game is being deleted" : "Delete from PS5")
+                                 : "Managed by PS4Mount",
+                      can_delete ? Command::remove : Command::none, can_delete && !other, false};
             return 1;
         }
         if (!game.from_nas)
@@ -1320,12 +1328,24 @@ class Library final : public app::Concept
         if (queue_.finished_entry == game.source.entry ||
             queue_.waiting(game.source.entry) != nullptr)
         {
-            out[0] = {"Copied", Command::none, false, false};
+            out[0] = {queue_.finished_install ? "Sent to PS5" : "Copied", Command::none, false, false};
             return 1;
         }
-        const CopyCheck check = copy_check(game);
+    const CopyCheck check = copy_check(game);
         // The first game starts copying at once; later ones wait their turn.
-        const char *label = queue_.entries.empty() ? "Download to PS5" : "Add to queue";
+        const bool package = is_package(game);
+        if (package)
+        {
+            const CopyCheck copy = copy_check(game, false);
+            const bool install_ready =
+                check == CopyCheck::fits || check == CopyCheck::space_unknown;
+            const bool copy_ready = copy == CopyCheck::fits || copy == CopyCheck::space_unknown;
+            out[0] = {"Install on PS5", Command::install, install_ready, install_ready};
+            out[1] = {"Download to PS5", Command::enqueue, copy_ready, false};
+            out[2] = {destination_label(), Command::destination, true, false};
+            return 3;
+        }
+        const char *label = !queue_.entries.empty() ? "Add to queue" : "Download to PS5";
         switch (check)
         {
         case CopyCheck::too_big:
@@ -1370,17 +1390,24 @@ class Library final : public app::Concept
         case Command::unqueue:
         {
             const int at = queued_at(game);
-            if (at >= 0 && queue_.entries[static_cast<std::size_t>(at)].started)
+            if (at >= 0 && (queue_.entries[static_cast<std::size_t>(at)].started ||
+                            queue_.entries[static_cast<std::size_t>(at)].accepted))
             {
-                open_confirm(command, game, feedback); // it has files to delete
+                open_confirm(command, game, feedback); // it has files to delete, or a part install
                 return;
             }
             ok = at >= 0 && transfers_.remove(at, &why);
             break;
         }
         case Command::enqueue:
+        case Command::install:
+        {
+            const bool install_package = command == Command::install;
             ok = transfers_.enqueue(connection_.connection(), game.source, game.title,
-                                    destination_, &why);
+                                    target_of(game, install_package), &why,
+                                    // Unknown counts as there: a part install of it is
+                                    // then never uninstalled by title ID.
+                                    game.on_ps5 || !space_.games_known, install_package);
             if (ok)
             {
                 // Back to the library, with the queue open on the right to
@@ -1393,6 +1420,7 @@ class Library final : public app::Concept
                 return;
             }
             break;
+        }
         case Command::pause:
             ok = transfers_.pause();
             if (!ok)
@@ -1459,10 +1487,15 @@ class Library final : public app::Concept
             const int at = queued_at(game);
             const QueueEntry &item = queue_.entries[static_cast<std::size_t>(std::max(at, 0))];
             content.title = "Remove " + game.title + " from the queue?";
-            content.body = "The " + gigabytes(static_cast<double>(item.done) / 1e9) +
-                           " copied so far will be deleted from " +
-                           destination_name(item.destination) +
-                           ". The game on your NAS isn't touched.";
+            if (item.package)
+                content.body = "The PS5's part install of it will be removed, freeing the room it "
+                               "set aside (an update or add-on is left for you to remove from the "
+                               "PS5's Downloads). The package on your NAS isn't touched.";
+            else
+                content.body = "The " + gigabytes(static_cast<double>(item.done) / 1e9) +
+                               " copied so far will be deleted from " +
+                               destination_name(item.destination) +
+                               ". The game on your NAS isn't touched.";
             content.buttons = {{"Cancel"}, {"Remove", ui::ButtonKind::primary, true}};
         }
         else
@@ -1554,10 +1587,15 @@ class Library final : public app::Concept
         }
         places_.set_options(std::move(options));
         places_.set_index(current);
-        // Anchored on the "Destination" button.
+        // Package pages have a third action: their destination button is last.
+        const int destination_action =
+            page_game_ >= 0 && page_game_ < static_cast<int>(games_.size()) &&
+                    is_package(games_[static_cast<std::size_t>(page_game_)])
+                ? 2
+                : 1;
         const float x = kPanel.x + 40.0f;
-        places_.set_bounds({x, kPanel.y + 206.0f + 92.0f, kPanel.w - 80.0f,
-                            places_.preferred_height()});
+        places_.set_bounds({x, kPanel.y + 206.0f + static_cast<float>(destination_action) * 92.0f,
+                            kPanel.w - 80.0f, places_.preferred_height()});
         places_shown_ = places_signature();
     }
 
@@ -1576,10 +1614,36 @@ class Library final : public app::Concept
     // listed (a drive that was unplugged, or no list yet).
     const Destination *destination() const
     {
+        return destination(destination_);
+    }
+    const Destination *destination(const std::string &path) const
+    {
         for (const Destination &place : space_.destinations)
-            if (place.path == destination_)
+            if (place.path == path)
                 return &place;
         return nullptr;
+    }
+
+    // A package (.pkg): the PS5 installs it (to its internal storage).
+    static bool is_package(const Game &game)
+    {
+        return game.from_nas && game.source.image && is_package_name(game.source.image_path);
+    }
+    // An update or add-on package (the library marks them in the title).
+    static bool is_addition(const Game &game)
+    {
+        const auto ends = [&game](const std::string &tail)
+        {
+            return game.title.size() >= tail.size() &&
+                   game.title.compare(game.title.size() - tail.size(), tail.size(), tail) == 0;
+        };
+        return is_package(game) && (ends(" (update)") || ends(" (add-on)"));
+    }
+    // Where this game would go: the chosen destination, except an installed
+    // package which goes through the PS5 installer on internal storage.
+    std::string target_of(const Game &game, bool install_package = true) const
+    {
+        return is_package(game) && install_package ? std::string(kInternalGames) : destination_;
     }
 
     enum class CopyCheck
@@ -1593,12 +1657,13 @@ class Library final : public app::Concept
         checking,      // NASBridge is still checking it can write there
     };
 
-    CopyCheck copy_check(const Game &game) const
+    CopyCheck copy_check(const Game &game, bool install_package = true) const
     {
         if (!space_.asked)
             return CopyCheck::space_unknown;
+        const std::string target = target_of(game, install_package);
         std::uint64_t free = 0;
-        if (const Destination *place = destination())
+        if (const Destination *place = destination(target))
         {
             if (place->writable == 0)
                 return CopyCheck::not_writable;
@@ -1610,7 +1675,7 @@ class Library final : public app::Concept
         {
             return CopyCheck::unavailable;
         }
-        else if (destination_ == kInternalGames && space_.known)
+        else if (target == kInternalGames && space_.known)
         {
             free = space_.free; // no list from ShadowMountPlus: its own numbers
         }
@@ -1621,14 +1686,14 @@ class Library final : public app::Concept
         if (game.size_gb <= 0.0)
             return CopyCheck::size_unknown;
         // What the queue will still write to this drive is spoken for.
-        const std::uint64_t queued = queue_.queued_for(destination_);
+        const std::uint64_t queued = queue_.queued_for(target);
         const double room = free > queued ? static_cast<double>(free - queued) : 0.0;
         return game.size_gb * 1e9 > room ? CopyCheck::too_big : CopyCheck::fits;
     }
 
-    double destination_free_gb() const
+    double destination_free_gb(const std::string &target) const
     {
-        const Destination *place = destination();
+        const Destination *place = destination(target);
         return static_cast<double>(place != nullptr ? place->free : space_.free) / 1e9;
     }
 
@@ -1673,7 +1738,7 @@ class Library final : public app::Concept
         else if (queue_.running() && !queue_.entries.empty())
         {
             const QueueEntry &head = queue_.entries.front();
-            status = "Copying " + head.title;
+            status = (head.package ? "Installing " : "Copying ") + head.title;
             if (queue_.phase == TransferState::copying && head.size > 0)
             {
                 char text[64];
@@ -1705,7 +1770,8 @@ class Library final : public app::Concept
         }
         else if (queue_.state == QueueState::failed)
         {
-            status = "Copying stopped: " + queue_.message;
+            const bool package = !queue_.entries.empty() && queue_.entries.front().package;
+            status = (package ? "Install stopped: " : "Copying stopped: ") + queue_.message;
             status_ink = theme.danger;
         }
         else if (removal_.busy())
@@ -2012,11 +2078,11 @@ class Library final : public app::Concept
             switch (queue_.state)
             {
             case QueueState::running:
-                label = "Copying to";
+                label = item.package ? "Installing on" : "Copying to";
                 if (!queue_.detail.empty())
                     text = queue_.detail;
                 else if (queue_.phase == TransferState::preparing)
-                    text = "Listing the game's files";
+                    text = item.package ? "Starting the install" : "Listing the game's files";
                 else if (queue_.phase == TransferState::finishing)
                     text = "Adding the game to the home screen";
                 else
@@ -2029,14 +2095,16 @@ class Library final : public app::Concept
                 bar = theme.warning;
                 break;
             case QueueState::failed:
-                label = "Copy stopped";
+                label = item.package ? "Install stopped" : "Copy stopped";
                 text = queue_.message;
                 text_ink = theme.danger;
                 bar = theme.danger;
                 break;
             default:
                 label = "Paused";
-                text = item.started ? copy_progress(item, 0.0) + " copied" : "Not started yet";
+                text = item.package && item.done > 0 ? "Resume starts the install again"
+                       : item.started                 ? copy_progress(item, 0.0) + " copied"
+                                                      : "Not started yet";
                 if (!queue_.message.empty())
                     text = queue_.message + "  \u00b7  " + text;
                 break;
@@ -2099,17 +2167,20 @@ class Library final : public app::Concept
         }
         else if (game.from_nas && queue_.finished_entry == game.source.entry)
         {
-            label = "Copied to";
+            label = queue_.finished_install ? "Sent to" : "Copied to";
             heading = destination_name(queue_.finished_destination);
-            text = "ShadowMountPlus is adding the game to the home screen";
+            text = queue_.finished_install
+                       ? "The PS5 is finishing the install: the game shows on the home screen when it's done"
+                       : "Install it from this package or use a payload to mount it";
             progress = 1.0f;
         }
         else
         {
-            label = "Copy to";
-            heading = destination_name(destination_);
-            const double free_gb = destination_free_gb();
-            const double queued_gb = static_cast<double>(queue_.queued_for(destination_)) / 1e9;
+            const std::string target = target_of(game);
+            label = is_package(game) ? "Install on" : "Copy to";
+            heading = destination_name(target);
+            const double free_gb = destination_free_gb(target);
+            const double queued_gb = static_cast<double>(queue_.queued_for(target)) / 1e9;
             char free_text[160];
             switch (check)
             {
@@ -2120,8 +2191,9 @@ class Library final : public app::Concept
                                   free_gb, queued_gb, free_gb - queued_gb - game.size_gb);
                 else
                     std::snprintf(free_text, sizeof(free_text),
-                                  "%.1f GB free  \u00b7  %.1f GB left after copying", free_gb,
-                                  free_gb - game.size_gb);
+                                  "%.1f GB free  \u00b7  %.1f GB left after %s", free_gb,
+                                  free_gb - game.size_gb,
+                                  is_package(game) ? "installing" : "copying");
                 break;
             case CopyCheck::too_big:
                 if (queued_gb > 0.0)
@@ -2144,12 +2216,12 @@ class Library final : public app::Concept
                 break;
             case CopyCheck::unavailable:
                 std::snprintf(free_text, sizeof(free_text), "Not connected  \u00b7  %s",
-                              destination_.c_str());
+                              target.c_str());
                 text_ink = theme.danger;
                 break;
             case CopyCheck::not_writable:
             {
-                const Destination *place = destination();
+                const Destination *place = destination(target);
                 std::snprintf(free_text, sizeof(free_text), "NASBridge can't write here (%s)",
                               place != nullptr ? place->why.c_str() : "");
                 text_ink = theme.danger;

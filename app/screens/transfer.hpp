@@ -33,6 +33,12 @@
 // knows each file from the plan; it can't list folders in its sandbox). The
 // game being copied can only be removed once the queue is paused.
 //
+// A game package (.pkg) takes its turn in the queue too, but isn't copied:
+// the copy helper serves it from the NAS to the PS5's own installer
+// (install_with_helper). Pause stops the install (the installer can't pause);
+// Resume starts it again. An install isn't saved with the queue: if NASBridge
+// closes, the helper finishes it on its own.
+//
 // Deleting a game on the PS5 is separate (it can run while the queue copies):
 // ShadowMountPlus deletes its files, then removes it from the home screen.
 
@@ -64,6 +70,13 @@ struct CopyPlan
     std::string title;
     std::string title_id;
     bool image = false;
+    bool package = false;    // a .pkg: installed by the PS5, not copied (image too)
+    // Packages: a full game the PS5 didn't have when it was queued, so a
+    // stopped install of it can be uninstalled by title ID without taking an
+    // installed game (an update or add-on shares its game's title ID) along.
+    bool package_base = false;
+    bool accepted = false; // the PS5's installer took it: it holds a part install and its room
+    bool handed = false;   // with the helper right now (it goes on if NASBridge closes)
     std::string source;      // on the NAS, decoded: the folder ("/games/Game/") or the file
     std::string destination; // "/data/homebrew", "/mnt/usb0/homebrew", ...
     std::string name;        // the folder or file name it gets there
@@ -135,6 +148,8 @@ struct QueueEntry
     std::uint64_t done = 0; // bytes already on the drive
     bool started = false;   // has files on the drive (removing it deletes them)
     bool image = false;     // an image (one file), not a folder game
+    bool package = false;   // a .pkg the PS5 installs (`done`: what its installer has)
+    bool accepted = false;  // packages: the PS5 holds a part install (removing it uninstalls it)
 };
 
 struct QueueStatus
@@ -156,9 +171,10 @@ struct QueueStatus
     // Games whose files are being deleted after leaving the queue.
     std::vector<std::string> discarding;
     std::map<std::string, float> discarded; // how far each of those is, 0..1
-    // The last game copied (it stays "Copied" until ShadowMountPlus lists it).
+    // Last completed queue item, until another queue event changes it.
     std::string finished_entry;
     std::string finished_destination;
+    bool finished_install = false; // true only when PS5 installer took a .pkg
     // Copied games ShadowMountPlus adds only once NASBridge is closed: it
     // counts NASBridge as a running game and holds its scans until then.
     struct Waiting
@@ -211,8 +227,11 @@ class Transfers
 
     // Each returns false (with *why) when it can't be done now.
     // Adds a game at the end; starts copying when the queue was empty.
+    // `install_package` keeps .pkg on the PS5 installer path; false copies it
+    // like any other image, to `destination`.
     bool enqueue(const Connection &connection, const NasGame &game, const std::string &title,
-                 const std::string &destination, std::string *why);
+                 const std::string &destination, std::string *why, bool on_ps5 = false,
+                 bool install_package = true);
     bool pause();
     bool resume(const Connection &connection, std::string *why);
     // Moves the game at `index` one place (delta -1 up, +1 down). The game
